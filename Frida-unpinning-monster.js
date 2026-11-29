@@ -1966,7 +1966,7 @@ std_string_c_str (StdString * self)
 
 
 // Put your CA certificate data here in PEM format:
-const CERT_PEM = `-----BEGIN CERTIFICATE-----
+const CERT_PEM_CAIDO = `-----BEGIN CERTIFICATE-----
 MIIBuTCCAV6gAwIBAgIUBtKgT0Cb5809456mJfXoh6QvoTEwCgYIKoZIzj0EAwIw
 OjELMAkGA1UEBhMCQ0ExCzAJBgNVBAgMAlFDMQ4wDAYDVQQKDAVDYWlkbzEOMAwG
 A1UEAwwFQ2FpZG8wHhcNMjUxMTE3MDY1NjAzWhcNMjkxMTE2MDY1NjAzWjA6MQsw
@@ -1978,6 +1978,31 @@ BBT+SSjPLbf4eRQvuux9yFJFFnT60jAKBggqhkjOPQQDAgNJADBGAiEA8H/dFCX2
 tQMFnsYCBYWpDAScbOYkA67yNbLTG7++H4cCIQCtLRS9i+CoY6TVHSGNkLg4YCUQ
 GWXhScGqG5YoC5m9/A==
 -----END CERTIFICATE-----`;
+
+const CERT_PEM_BURP= `-----BEGIN CERTIFICATE-----
+MIIDpzCCAo+gAwIBAgIEFol2+TANBgkqhkiG9w0BAQsFADCBijEUMBIGA1UEBhML
+UG9ydFN3aWdnZXIxFDASBgNVBAgTC1BvcnRTd2lnZ2VyMRQwEgYDVQQHEwtQb3J0
+U3dpZ2dlcjEUMBIGA1UEChMLUG9ydFN3aWdnZXIxFzAVBgNVBAsTDlBvcnRTd2ln
+Z2VyIENBMRcwFQYDVQQDEw5Qb3J0U3dpZ2dlciBDQTAeFw0xNDA4MjYxNTAxMjFa
+Fw0zNTA4MjYxNTAxMjFaMIGKMRQwEgYDVQQGEwtQb3J0U3dpZ2dlcjEUMBIGA1UE
+CBMLUG9ydFN3aWdnZXIxFDASBgNVBAcTC1BvcnRTd2lnZ2VyMRQwEgYDVQQKEwtQ
+b3J0U3dpZ2dlcjEXMBUGA1UECxMOUG9ydFN3aWdnZXIgQ0ExFzAVBgNVBAMTDlBv
+cnRTd2lnZ2VyIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzVI2
+ap9lSEeNiMbf6emOQ+t0vTwukgDmQyNOp9joMRmxWGkNC0kb3wypqrBMFX/LFHcm
+mULA2vqDc6QACJaTpnXB5JRe9JpLx49FvatTzCjuylP/LlRl7tNCEJ340nbx5X8b
+7HiBQybSSwybM5v8GI3xG4aU1u78L+c8vgtMlSJVjUIF79PFvsFzokap7+oLNKQ9
+1P4ko0aXREwXbxaw+KQVPb4mlaGw6/QdfI07xS4UK+nA8i44jBQMuGCPvTqRqcsk
+nwnaknC/YrQMjCg8CC7IXj8t0/np5vgcCYuCdCHCltzxFfZ01FC/4JEhduXUTwrL
+ju9vHlPAm9GJADwL1wIDAQABoxMwETAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3
+DQEBCwUAA4IBAQBxZqWM5zv6D5A/TM+2Uu015mD2DHRwtZHWsSFZrJtG56M6VYZ5
+WvVifRfZ66TJ+ft3oltf8q8e1JO/Adm0ohtwxldy5r0JonZKis6z5cO33IQztOzU
+l0KZ+kp78oQOw9SpoSJ7tM5tV4jTvEH4ERUAlkBp+UBSjJ+sv0YIIShYSsVOnZXP
+yj2j2DSu/8WdlMSLTxnIQa5t4X4z4bGX7vbHVbnMsycjyXF9htCQhOwqPCUet++I
+VkUU3xu51+/srd0a+DYKb8V9qMuhKgbgPq4McrTmizpCq4XHLLCy4m94tcRRWx8c
+LaKSkyaSLkcPX3+uGSqcEvxEcmCEa3qJn4rD
+-----END CERTIFICATE-----`;
+
+const CERT_PEM=CERT_PEM_BURP;
 
 // Put your intercepting proxy's address here:
 const PROXY_HOST = '192.168.1.51';
@@ -2124,6 +2149,226 @@ function pemToDer(input) {
 
 const CERT_DER = pemToDer(CERT_PEM);
 
+// ----------------------------------------------------------------------------
+// Chain acceptance
+// ----------------------------------------------------------------------------
+//
+// The original code treated a connection as trusted only when the configured CA
+// certificate itself appeared in the chain the peer sent. That is what TLS calls a
+// "root" or "trust anchor", and by convention it is NOT transmitted: the peer sends
+// only the leaf (plus any intermediates), because the client is expected to already
+// hold the anchor.
+//
+// Burp follows that convention, so its CA is never in the chain, the exact-match
+// test could never succeed, and every connection was rejected. Some proxies happen
+// to include their CA, which is why the same script appeared to work against them.
+//
+// So we now accept either of these:
+//
+//   1. the configured CA is present in the chain (exact bytes), or
+//   2. the leaf certificate is issued directly by the configured CA, which we decide
+//      by comparing the leaf's issuer Name to the CA's subject Name, byte for byte.
+//
+// Case 2 is name-based, not signature-based, so it does not by itself prove that a
+// leaf was signed by the CA's private key. Combined with BoringSSL's own handshake
+// validation that is fine for interception testing, but it is deliberately narrow:
+// only certificates naming this one specific CA as issuer are accepted.
+
+/** Reads one DER tag-length-value at `offset`. Returns null if it doesn't fit. */
+function derReadTLV(buffer, offset) {
+    if (offset < 0 || offset + 2 > buffer.length) return null;
+
+    const tag = buffer[offset];
+    const firstLengthByte = buffer[offset + 1];
+    let headerLength = 2;
+    let length;
+
+    if (firstLengthByte < 0x80) {
+        length = firstLengthByte;
+    } else {
+        const lengthBytes = firstLengthByte & 0x7f;
+        if (lengthBytes === 0 || lengthBytes > 4) return null; // indefinite or absurd
+        if (offset + 2 + lengthBytes > buffer.length) return null;
+
+        length = 0;
+        for (let i = 0; i < lengthBytes; i++) {
+            length = (length * 256) + buffer[offset + 2 + i];
+        }
+        headerLength = 2 + lengthBytes;
+    }
+
+    const valueOffset = offset + headerLength;
+    const end = valueOffset + length;
+    if (end > buffer.length) return null;
+
+    return { tag, start: offset, valueOffset, end };
+}
+
+/**
+ * Extracts the raw, encoded `issuer` or `subject` Name from a DER certificate.
+ *
+ * Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+ * TBSCertificate ::= SEQUENCE {
+ *     [0] EXPLICIT version (optional), serialNumber, signature,
+ *     issuer, validity, subject, subjectPublicKeyInfo, ... }
+ *
+ * Both Names are copied verbatim by any CA when it issues a certificate, so a byte
+ * comparison of the two is exact.
+ */
+function extractCertName(certDer, which) {
+    const outer = derReadTLV(certDer, 0);
+    if (!outer || outer.tag !== 0x30) return null;
+
+    const tbs = derReadTLV(certDer, outer.valueOffset);
+    if (!tbs || tbs.tag !== 0x30) return null;
+
+    let offset = tbs.valueOffset;
+
+    const version = derReadTLV(certDer, offset);
+    if (!version) return null;
+    if (version.tag === 0xa0) offset = version.end; // skip explicit [0] version
+
+    const serial = derReadTLV(certDer, offset);
+    if (!serial || serial.tag !== 0x02) return null;
+    offset = serial.end;
+
+    const signature = derReadTLV(certDer, offset);
+    if (!signature || signature.tag !== 0x30) return null;
+    offset = signature.end;
+
+    const issuer = derReadTLV(certDer, offset);
+    if (!issuer || issuer.tag !== 0x30) return null;
+    offset = issuer.end;
+
+    const validity = derReadTLV(certDer, offset);
+    if (!validity || validity.tag !== 0x30) return null;
+    offset = validity.end;
+
+    const subject = derReadTLV(certDer, offset);
+    if (!subject || subject.tag !== 0x30) return null;
+
+    if (which === 'issuer') return certDer.subarray(issuer.start, issuer.end);
+    if (which === 'subject') return certDer.subarray(subject.start, subject.end);
+    return null;
+}
+
+function bytesEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+/** The CA's subject Name, which any certificate it signs will carry as its issuer. */
+const CERT_SUBJECT_NAME = extractCertName(CERT_DER, 'subject');
+
+if (!CERT_SUBJECT_NAME) {
+    throw new Error(
+        'Could not parse the subject Name out of CERT_PEM. Check that CERT_PEM holds a ' +
+        'single well-formed certificate between BEGIN/END CERTIFICATE markers.'
+    );
+}
+
+/** True if `certDer` was issued directly by the configured CA (by Name comparison). */
+function isIssuedByOurCA(certDer) {
+    const issuerName = extractCertName(certDer, 'issuer');
+    if (!issuerName) return false;
+    return bytesEqual(issuerName, CERT_SUBJECT_NAME);
+}
+
+/** True if `certDer` is exactly the configured CA certificate. */
+function isOurCACert(certDer) {
+    return bytesEqual(certDer, CERT_DER);
+}
+
+/**
+ * Decides whether a certificate is one this script should trust unconditionally:
+ * the CA itself, or a leaf the CA issued.
+ */
+function isTrustedByOurCA(certDer) {
+    return isOurCACert(certDer) || isIssuedByOurCA(certDer);
+}
+
+// ----------------------------------------------------------------------------
+// Diagnostics: SHA-256 (pure JS, since Frida's runtime has no crypto module) so
+// any rejected certificate can be compared against `openssl x509 -fingerprint`.
+// ----------------------------------------------------------------------------
+
+const _rotr32 = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+
+function sha256Hex(bytes) {
+    const K = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ];
+    const H = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    ];
+
+    const bitLength = bytes.length * 8;
+    const padded = new Uint8Array((((bytes.length + 9) + 63) >> 6) << 6);
+    padded.set(bytes);
+    padded[bytes.length] = 0x80;
+
+    const view = new DataView(padded.buffer);
+    view.setUint32(padded.length - 8, Math.floor(bitLength / 0x100000000));
+    view.setUint32(padded.length - 4, bitLength >>> 0);
+
+    const w = new Uint32Array(64);
+
+    for (let offset = 0; offset < padded.length; offset += 64) {
+        for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4);
+        for (let i = 16; i < 64; i++) {
+            const s0 = (_rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+            const s1 = (_rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+        }
+
+        let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+
+        for (let i = 0; i < 64; i++) {
+            const S1 = (_rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)) >>> 0;
+            const ch = ((e & f) ^ (~e & g)) >>> 0;
+            const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+            const S0 = (_rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)) >>> 0;
+            const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+            const t2 = (S0 + maj) >>> 0;
+
+            h = g; g = f; f = e; e = (d + t1) >>> 0;
+            d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+        }
+
+        H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+        H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+
+    return H.map((x) => x.toString(16).padStart(8, '0')).join('');
+}
+
+const _loggedRejectedCerts = new Set();
+
+/** Logs each distinct certificate that failed the trust check, exactly once. */
+function logRejectedCert(source, certData) {
+    const fingerprint = sha256Hex(certData);
+    if (_loggedRejectedCerts.has(fingerprint)) return;
+    _loggedRejectedCerts.add(fingerprint);
+
+    console.log(`[i] ${source}: cert not issued by the configured CA ` +
+        `(len=${certData.length} sha256=${fingerprint})`);
+    console.log(`[i] ${source}: configured CA is len=${CERT_DER.length} sha256=${sha256Hex(CERT_DER)}`);
+}
+
+console.log(`[i] Trusting certificates issued by: ${CERT_SUBJECT_NAME.length} byte Name, ` +
+    `CA sha256=${sha256Hex(CERT_DER)}`);
+
 // Calls the callback with the Frida Module, either immediately if it's already loaded, or as
 // soon as it is:
 function waitForModule(moduleName, callback) {
@@ -2206,7 +2451,7 @@ Process.attachModuleObserver({
             'libsystem_c.dylib',      // iOS
             'libsystem_kernel.dylib' // iOS (syscall wrappers, e.g. fcntl)
         ].map((name) => Process.findModuleByName(name))
-         .filter((mod) => mod !== null);
+            .filter((mod) => mod !== null);
 
         if (systemModules.length === 0) throw new Error("Could not find any libc/libsystem module");
 
@@ -2383,8 +2628,8 @@ Process.attachModuleObserver({
 
     console.log(`== Redirecting ${
         IGNORED_NON_HTTP_PORTS.length === 0
-        ? 'all'
-        : 'all unrecognized'
+            ? 'all'
+            : 'all unrecognized'
     } TCP connections to ${PROXY_HOST}:${PROXY_PORT} ==`);
 
     const isIPv4Mapped = (/** @type {Uint8Array} */ hostBytes) =>
@@ -2500,7 +2745,7 @@ Process.attachModuleObserver({
         const atyp = replyHeader.add(3).readU8();
         const addressLength = atyp === 0x01 ? 4 + 2   // IPv4 + port
             : atyp === 0x04 ? 16 + 2                  // IPv6 + port
-            : 0;
+                : 0;
 
         if (!addressLength) {
             // Hostnames (ATYP 3) are legal but rare & HTK never uses them, just reject
@@ -2655,19 +2900,34 @@ function patchTargetLib(targetModule, targetName) {
 
         const chainLength = Number(sk_num(peerCerts));
 
+        let leafCertData = null;
+
         // Loop through every cert in the chain:
         for (let i = 0; i < chainLength; i++) {
-            // For each cert, check if it *exactly* matches our configured CA cert:
             const cert = sk_value(peerCerts, i);
             const certDataLength = crypto_buffer_len(cert).toNumber();
-
-            if (certDataLength !== CERT_DER.byteLength) continue;
+            if (certDataLength <= 0) continue;
 
             const certPointer = crypto_buffer_data(cert);
             const certData = new Uint8Array(certPointer.readByteArray(certDataLength));
 
-            if (certData.every((byte, j) => CERT_DER[j] === byte)) return true;
+            // Best case: the CA itself is in the chain, exactly as configured.
+            if (isOurCACert(certData)) {
+                if (DEBUG_MODE) console.log('[tls] configured CA found in peer chain');
+                return true;
+            }
+
+            if (i === 0) leafCertData = certData;
         }
+
+        // Normal case: the trust anchor is not transmitted, so accept a leaf that our
+        // CA issued. This is what makes Burp work - Burp sends only the leaf.
+        if (leafCertData && isIssuedByOurCA(leafCertData)) {
+            if (DEBUG_MODE) console.log('[tls] leaf is issued by the configured CA');
+            return true;
+        }
+
+        if (leafCertData) logRejectedCert('native TLS', leafCertData);
 
         return false;
     };
@@ -2940,10 +3200,10 @@ Java.perform(() => {
         // Scanning every class is slow, so we can the apps own classes in full, but scan platform
         // classes only for *Proxy* (matches all known cases).
         const selectorClassNames = new Set([
-            '*Proxy*!select(java.net.URI): java.util.List/s',
-            '*!select(java.net.URI): java.util.List/su'
-        ].flatMap((query) => Java.enumerateMethods(query))
-            .flatMap((matchingLoader) => matchingLoader.classes.map((classData) => classData.name))
+                '*Proxy*!select(java.net.URI): java.util.List/s',
+                '*!select(java.net.URI): java.util.List/su'
+            ].flatMap((query) => Java.enumerateMethods(query))
+                .flatMap((matchingLoader) => matchingLoader.classes.map((classData) => classData.name))
         );
 
         const proxySelectorClasses = [...selectorClassNames]
@@ -3568,22 +3828,22 @@ Java.perform(function () {
             const methodDescription = `${methodName}${
                 overload === '*'
                     ? '(*)'
-                : overload
-                    ? '(' + overload.map((argType) => {
+                    : overload
+                        ? '(' + overload.map((argType) => {
                         // Simplify arg names to just the class name for simpler logs:
                         const argClassName = argType.split('.').slice(-1)[0];
                         if (argType.startsWith('[L')) return `${argClassName}[]`;
                         else return argClassName;
                     }).join(', ') + ')'
-                // No overload:
-                    : ''
+                        // No overload:
+                        : ''
             }`
 
             let targetMethodImplementations = [];
             try {
                 if (namedTargetMethod) {
                     if (!overload) {
-                            // No overload specified
+                        // No overload specified
                         targetMethodImplementations = [namedTargetMethod];
                     } else if (overload === '*') {
                         // Targetting _all_ overloads
@@ -4794,8 +5054,13 @@ Java.perform(() => {
                         const certDataLength = i2d_X509(x509Cert, outPtr)
                         const certData = new Uint8Array(derBuffer.readByteArray(certDataLength));
 
-                        if (certData.every((byte, j) => CERT_DER[j] === byte)) {
+                        // Accept the CA itself, or (the normal case) any certificate our
+                        // CA issued - the anchor is never sent in the chain, so requiring
+                        // an exact CA match here would reject every real connection.
+                        if (isTrustedByOurCA(certData)) {
                             retval.replace(1); // We trust this certificate, return success
+                        } else {
+                            logRejectedCert('flutter', certData);
                         }
                     } catch (error) {
                         console.error('[!] Internal error in Flutter certificate unpinning:', error);
