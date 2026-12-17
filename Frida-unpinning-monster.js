@@ -2005,11 +2005,11 @@ LaKSkyaSLkcPX3+uGSqcEvxEcmCEa3qJn4rD
 const CERT_PEM=CERT_PEM_BURP;
 
 // Put your intercepting proxy's address here:
-const PROXY_HOST = '192.168.1.51';
+const PROXY_HOST = '192.168.1.49';
 const PROXY_PORT = 8083;
 
 // If you like, set to to true to enable extra logging:
-const DEBUG_MODE = false;
+const DEBUG_MODE = true;
 
 // If you find issues with non-HTTP traffic being captured (due to the
 // native connect hook script) you can add ports here to exempt traffic
@@ -2029,6 +2029,13 @@ const BLOCK_HTTP3 = true;
 // non-HTTP traffic through your proxy (to view it raw, and
 // avoid breaking non-HTTP traffic en route).
 const PROXY_SUPPORTS_SOCKS5 = false;
+
+// Engine-agnostic Flutter certificate unpinning (the kill_flutter technique): in addition
+// to the pattern-based Flutter hook, locate BoringSSL's certificate chain verifier from
+// its "ssl_client"/"ssl_server" string literals and force it to accept every chain. This
+// needs no signature for the Flutter engine build, so it keeps working on new releases
+// (and still installs if the pattern-based hook cannot match the loaded libflutter.so).
+const FLUTTER_GENERIC_VERIFIER = true;
 
 
 // ----------------------------------------------------------------------------
@@ -4576,6 +4583,39 @@ Java.perform(() => {
 
 
 
+/**************************************************************************************************
+ *
+ * This script hooks Flutter internal certificate handling, to trust our certificate (and ignore
+ * any custom certificate validation - e.g. pinning libraries) for all TLS connections.
+ *
+ * Unfortunately Flutter is shipped as native code with no exported symbols, so we have to do this
+ * by matching individual function signatures by known patterns of assembly instructions. In
+ * some cases, this goes further and uses larger functions as anchors - allowing us to find the
+ * very short functions correctly, where the patterns would otherwise have false positives.
+ *
+ * Flutter ships a separate engine build per mode: apps run with `flutter run` bundle the JIT
+ * 'debug' engine, while `flutter build --release` bundles a distinct AOT 'release' engine, built
+ * with LTO (and, on arm64, the LLVM machine outliner) so that the same functions compile to
+ * visibly different code. We therefore carry a separate set of patterns for each, and detect
+ * which engine is loaded at runtime.
+ *
+ * In release builds LTO also inlines X509_STORE_CTX_get_current_cert (a one-line accessor) into
+ * its callers, so there is no function left to call. Instead we locate the instruction that reads
+ * the field inside CertificateCallback and recover the struct offset from it, then read the
+ * certificate out of the store directly.
+ *
+ * The patterns here have been generated from every non-patch release of Flutter from v2.0.0
+ * to v3.44.0, plus an additional arm64 signature for Flutter 3.47.x / Dart 3.13.x. They may
+ * need updates for new versions in future.
+ *
+ * Currently this is limited to just Android, but in theory this can be expanded to iOS and
+ * desktop platforms in future.
+ *
+ * Source available at https://github.com/httptoolkit/frida-interception-and-unpinning/
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * SPDX-FileCopyrightText: Tim Perry <tim@httptoolkit.com>
+ *
+ *************************************************************************************************/
 
 (() => {
     const PATTERNS = {
@@ -4766,7 +4806,8 @@ Java.perform(() => {
                     "ff 83 02 d1 fe 57 08 a9 f4 4f 09 a9 a0 06 00 b4 ?? ?? ?? 94 e0 ?? ?? 91 ?? ?? ?? 94 e0 05 00 34 02 02 80 52",
                     "ff 83 02 d1 fe 57 08 a9 f4 4f 09 a9 c0 06 00 b4 ?? ?? ?? 94 e0 ?? ?? 91 ?? ?? ?? 94 00 06 00 34 02 02 80 52",
                     "ff 03 02 d1 fe 33 00 f9 f4 4f 07 a9 c0 03 00 b4 ?? ?? ?? 94 e0 03 00 91 ?? ?? ?? 94 e0 02 00 34 02 02 80 52",
-                    "ff 43 03 d1 fe 53 00 f9 f6 57 0b a9 f4 4f 0c a9 60 09 00 b4 00 e4 00 6f ?? ?? ?? 94 ?? ?? ?? 94 e0 09 00 34"
+                    "ff 43 03 d1 fe 53 00 f9 f6 57 0b a9 f4 4f 0c a9 60 09 00 b4 00 e4 00 6f ?? ?? ?? 94 ?? ?? ?? 94 e0 09 00 34",
+                    "ff 03 02 d1 fe 33 00 f9 f4 4f 07 a9 ?0 03 00 b4 ?? ?? ?? 94 e0 03 00 91 ?? ?? ?? 94 ?0 02 00 34"
                 ],
                 "anchor": "bssl::x509_to_buffer"
             },
@@ -4774,7 +4815,8 @@ Java.perform(() => {
                 "anchor": "dart::bin::SSLCertContext::CertificateCallback",
                 "anchorMode": "within",
                 "signatures": [
-                    "74 ?? ?? f9"
+                    "74 ?? ?? f9",
+                    "73 06 40 f9 d3 ?? ?? b4 75 fe df 88 bf 06 00 31"
                 ]
             }
         },
@@ -4921,15 +4963,24 @@ Java.perform(() => {
      * inlined, so we find the single instruction inside CertificateCallback that reads the
      * field and take the displacement straight out of it. That way a future BoringSSL layout
      * change is picked up automatically, rather than silently reading the wrong field.
+     *
+     * Each signature is scanned on its own, and we take the first that produces exactly one
+     * match: these signatures are per engine-build (Flutter 3.47/Dart 3.13 changed this load
+     * from 'ldr x?, [x?, #0x..]' to 'ldr x?, [x?, #8]', reading store_ctx->cert), so the
+     * signatures for other builds may legitimately match nothing here.
      */
     function findCurrentCertOffset(platformPatterns, certificateCallbackAddr) {
         const patternInfo = platformPatterns[CURRENT_CERT_FIELD];
 
-        const results = scanForSignature(
-            certificateCallbackAddr,
-            MAX_FUNCTION_BYTES_TO_SCAN,
-            patternInfo.signatures
-        );
+        let results = [];
+        for (const signature of patternInfo.signatures) {
+            results = scanForSignature(
+                certificateCallbackAddr,
+                MAX_FUNCTION_BYTES_TO_SCAN,
+                [signature]
+            );
+            if (results.length === 1) break;
+        }
 
         if (results.length !== 1) {
             throw new Error(`Found ${results.length} matches for ${CURRENT_CERT_FIELD} - expected exactly one`);
@@ -4948,6 +4999,112 @@ Java.perform(() => {
         }
 
         return offset;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Matching our own CA
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Minimal DER TLV reader, used only to pull the issuer/subject Name out of certificates
+     * below. Returns the bounds of the element starting at `offset`, or null if it doesn't
+     * parse cleanly.
+     */
+    function readDerElement(bytes, offset) {
+        if (offset < 0 || offset + 2 > bytes.length) return null;
+
+        let length = bytes[offset + 1];
+        let contentStart = offset + 2;
+
+        if (length & 0x80) {
+            const lengthBytes = length & 0x7f;
+            if (lengthBytes === 0 || lengthBytes > 4) return null;
+            if (contentStart + lengthBytes > bytes.length) return null;
+
+            length = 0;
+            for (let i = 0; i < lengthBytes; i++) {
+                length = (length * 256) + bytes[contentStart + i];
+            }
+            contentStart += lengthBytes;
+        }
+
+        const end = contentStart + length;
+        if (end > bytes.length) return null;
+
+        return { tag: bytes[offset], start: offset, contentStart: contentStart, end: end };
+    }
+
+    /**
+     * Pulls the raw DER bytes of a certificate's issuer or subject Name field out of its
+     * DER bytes:
+     *   Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, ... }
+     *   TBSCertificate ::= SEQUENCE {
+     *     [0] version?, serialNumber, signature, issuer, validity, subject, ...
+     *   }
+     */
+    function getCertificateNameDer(certDer, wantSubject) {
+        const cert = readDerElement(certDer, 0);
+        if (!cert || cert.tag !== 0x30) return null;
+
+        const tbsCert = readDerElement(certDer, cert.contentStart);
+        if (!tbsCert || tbsCert.tag !== 0x30) return null;
+
+        let element = readDerElement(certDer, tbsCert.contentStart);
+        if (!element) return null;
+
+        if (element.tag === 0xa0) { // [0] EXPLICIT version (only present on v2+ certs)
+            element = readDerElement(certDer, element.end);
+            if (!element) return null;
+        }
+
+        element = readDerElement(certDer, element.end); // signature AlgorithmIdentifier
+        if (!element) return null;
+
+        const issuer = readDerElement(certDer, element.end);
+        if (!issuer) return null;
+
+        element = readDerElement(certDer, issuer.end); // validity
+        if (!element) return null;
+
+        const subject = readDerElement(certDer, element.end);
+        if (!subject) return null;
+
+        const name = wantSubject ? subject : issuer;
+        return certDer.subarray(name.start, name.end);
+    }
+
+    function bytesEqual(a, b) {
+        if (!a || !b || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (a[i] !== b[i]) return false;
+        }
+        return true;
+    }
+
+    let cachedOurCASubjectDer;
+    function getOurCASubjectDer() {
+        if (cachedOurCASubjectDer === undefined) {
+            cachedOurCASubjectDer = getCertificateNameDer(CERT_DER, true);
+        }
+        return cachedOurCASubjectDer;
+    }
+
+    /**
+     * Should we trust this certificate, overriding the app's decision?
+     *
+     *  - On Flutter builds before Dart 3.13, CertificateCallback receives the certificate that
+     *    failed verification - in practice our CA, when it's the root of the proxy's chain - so
+     *    an exact match against our CA certificate is what we look for.
+     *  - Since Dart 3.13 (Flutter 3.46+), CertificateCallback always receives the *leaf*
+     *    certificate instead (dart-lang/sdk commit 9eeefc7), so instead we accept any
+     *    certificate issued by our CA: one whose issuer name is our CA's subject name.
+     */
+    function isTrustedByOurCA(certDer) {
+        if (certDer.every((byte, j) => CERT_DER[j] === byte)) {
+            return true; // This certificate *is* our CA certificate
+        }
+
+        return bytesEqual(getCertificateNameDer(certDer, false), getOurCASubjectDer());
     }
 
     /**
@@ -5009,8 +5166,388 @@ Java.perform(() => {
         throw new Error(`Could not match any known Flutter patterns for ${Process.arch}`);
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Engine-agnostic Flutter verifier discovery (the "kill_flutter" technique)
+    // ---------------------------------------------------------------------------------------------
+
+    /*
+     * The pattern tables above only cover the engine builds they have signatures for, and every
+     * new Flutter release moves the code again. This backstop uses the one thing every
+     * libflutter.so has in common: BoringSSL's source code.
+     *
+     * ssl_crypto_x509_session_verify_cert_chain(), the function that decides whether a server
+     * certificate chain is trusted, passes the two purpose names "ssl_client" and "ssl_server"
+     * to X509_VERIFY_PARAM_lookup(). Find the two string literals in libflutter.so's read-only
+     * data, find the instructions that materialise their addresses (ADRP+ADD on arm64,
+     * RIP-relative LEA on x86-64), keep pairs of references that sit in the same function, and
+     * walk back to that function's prologue.
+     *
+     * That walk also finds X509_VERIFY_PARAM_lookup() itself, which compares its argument against
+     * the same two literals. The lookup returns a pointer, so forcing its return value would
+     * crash its callers; it is dropped by keeping only candidates that call another candidate -
+     * the verifier calls the lookup, never the other way around.
+     *
+     * The verifier returns a bool, so forcing that to 1 accepts every certificate chain, with
+     * no signature, no version database and no hardcoded offset involved.
+     */
+
+    const GENERIC_FLUTTER_ANCHORS = ['ssl_client', 'ssl_server'];
+    const GENERIC_FLUTTER_PROLOGUE_WINDOW = 0x800; // how far back from a reference the prologue may be
+    const GENERIC_FLUTTER_PAIR_RADIUS = 0x800;     // max gap between the two string references
+    const GENERIC_FLUTTER_CALL_WINDOW = 0x800;     // how far into a candidate we look for calls
+    const GENERIC_FLUTTER_ARM64_NOP = 0xd503201f;
+    const GENERIC_FLUTTER_ARM64_RET = 0xd65f03c0;
+    const GENERIC_FLUTTER_HOOKED = new Set();
+
+    /** The module's memory ranges with exactly `protection`, clamped to the module. */
+    function flutterModuleRanges(moduleBase, moduleSize, protection) {
+        const moduleEnd = moduleBase.add(moduleSize);
+        return Process.enumerateRanges(protection)
+            .filter(range => range.base.compare(moduleBase) >= 0 && range.base.compare(moduleEnd) < 0)
+            .map(range => {
+                const rangeEnd = range.base.add(range.size);
+                const end = rangeEnd.compare(moduleEnd) < 0 ? rangeEnd : moduleEnd;
+                return { base: range.base, size: end.sub(range.base).toUInt32() };
+            });
+    }
+
+    function flutterHexByte(value) {
+        return ('0' + (value & 0xff).toString(16)).slice(-2);
+    }
+
+    function flutterAsciiPattern(text) {
+        const parts = [];
+        for (let i = 0; i < text.length; i++) parts.push(flutterHexByte(text.charCodeAt(i)));
+        parts.push('00'); // the literals are NUL-terminated C strings
+        return parts.join(' ');
+    }
+
+    /** Addresses of the NUL-terminated string literal `text` inside libflutter.so. */
+    function flutterStringLiterals(moduleBase, moduleSize, text) {
+        const pattern = flutterAsciiPattern(text);
+
+        // rodata is normally mapped r--; some linkers leave it inside the r-x text segment.
+        for (const protection of ['r--', 'r-x', 'rw-']) {
+            const addresses = [];
+            for (const range of flutterModuleRanges(moduleBase, moduleSize, protection)) {
+                for (const match of Memory.scanSync(range.base, range.size, pattern)) {
+                    addresses.push(match.address);
+                }
+            }
+            if (addresses.length > 0) return addresses;
+        }
+
+        return [];
+    }
+
+    function arm64IsFunctionStart(word) {
+        const value = word >>> 0;
+        if (((value & 0xff8003ff) >>> 0) === 0xd10003ff) return true; // sub sp, sp, #imm
+        if (((value & 0xffc07fff) >>> 0) === 0xa9007bfd) return true; // stp x29, x30, [sp, #imm]
+        if (((value & 0xffc07fff) >>> 0) === 0xa9807bfd) return true; // stp x29, x30, [sp, #imm]!
+        if (value === 0xd503233f || value === 0xd503237f) return true; // paciasp / pacibsp
+        if (((value & 0xfffffc1f) >>> 0) === 0xd503245f) return true; // bti c
+        // Leaf prologues that pre-decrement sp while saving LR plus one other register, e.g.
+        // 'stp x30, x19, [sp, #-0x10]!' - X509_VERIFY_PARAM_lookup starts this way in 3.47.
+        if (((value & 0xffc00000) >>> 0) === 0xa9800000 && ((value >>> 5) & 0x1f) === 31 &&
+            ((value & 0x1f) === 30 || ((value >>> 10) & 0x1f) === 30)) return true;
+        return false;
+    }
+
+    function arm64EndsFunction(word) {
+        const value = word >>> 0;
+        if (value === 0 || value === GENERIC_FLUTTER_ARM64_NOP || value === GENERIC_FLUTTER_ARM64_RET) return true;
+        if (((value & 0xfc000000) >>> 0) === 0x14000000) return true; // b
+        if (((value & 0xfffffc1f) >>> 0) === 0xd61f0000) return true; // br
+        return false;
+    }
+
+    /**
+     * Nearest function entry before `site`. An entry only counts when the word before it ends
+     * the previous function (ret/b/br/nop), so the walk never stops on a mid-function stp.
+     */
+    function arm64FunctionStartNear(site, range) {
+        const lowest = site.sub(GENERIC_FLUTTER_PROLOGUE_WINDOW);
+        const floor = lowest.compare(range.base) < 0 ? range.base : lowest;
+
+        for (let address = site; address.compare(floor) >= 0; address = address.sub(4)) {
+            if (!arm64IsFunctionStart(address.readU32())) continue;
+
+            const before = address.sub(4);
+            if (before.compare(range.base) >= 0 && !arm64EndsFunction(before.readU32())) continue;
+
+            // Keep bti/paciasp inside the hooked prologue: starting after paciasp would sign
+            // and verify the return address with different keys.
+            let start = address;
+            while (start.sub(4).compare(range.base) >= 0) {
+                const previous = start.sub(4).readU32() >>> 0;
+                if (previous === GENERIC_FLUTTER_ARM64_NOP || !arm64IsFunctionStart(previous)) break;
+                start = start.sub(4);
+            }
+            return start;
+        }
+        return null;
+    }
+
+    /** Instruction addresses that materialise `target` via an ADRP+ADD pair (arm64). */
+    function arm64ReferencesTo(execRanges, target) {
+        const low12 = target.toUInt32() & 0xfff;
+        // 'add xD, xN, #imm12' is 0x91000000 | imm12 << 10 | Rn << 5 | Rd, so in little-endian
+        // byte order byte 2 holds imm12[11:6] and byte 3 is the 0x91 opcode byte.
+        const pattern = `?? ?? ${flutterHexByte(low12 >>> 6)} 91`;
+        const references = [];
+
+        for (const range of execRanges) {
+            const rangeEnd = range.base.add(range.size);
+            for (const match of Memory.scanSync(range.base, range.size, pattern)) {
+                const site = match.address;
+                if (site.add(4).compare(rangeEnd) > 0) continue;
+
+                const add = site.readU32();
+                if (((add >>> 10) & 0xfff) !== low12) continue;
+
+                const baseRegister = (add >>> 5) & 0x1f;
+                const previous = site.sub(4);
+                if (previous.compare(range.base) < 0) continue;
+
+                const adrp = previous.readU32();
+                if (((adrp & 0x9f000000) >>> 0) !== 0x90000000) continue;
+                if ((adrp & 0x1f) !== baseRegister) continue;
+
+                let pageIndex = ((((adrp >>> 5) & 0x7ffff) << 2) | ((adrp >>> 29) & 0x3));
+                if (pageIndex & 0x100000) pageIndex -= 0x200000; // sign-extend imm21
+                const page = previous.sub(previous.and(0xfff)).add(pageIndex * 0x1000);
+                if (!page.equals(target.sub(target.and(0xfff)))) continue;
+
+                references.push(site);
+            }
+        }
+
+        return references;
+    }
+
+    function x64IsFunctionStart(address, range) {
+        if (address.compare(range.base) < 0) return false;
+        const first = address.readU8();
+        if (first === 0x55) return true; // push rbp
+        if (first === 0xf3 && address.add(1).readU8() === 0x0f &&
+            address.add(2).readU8() === 0x1e && address.add(3).readU8() === 0xfa) return true; // endbr64
+        if (first === 0x48) {
+            const second = address.add(1).readU8();
+            const third = address.add(2).readU8();
+            if (second === 0x89 && third === 0xe5) return true; // mov rbp, rsp
+            if (second === 0x83 && third === 0xec) return true; // sub rsp, imm8
+            if (second === 0x81 && third === 0xec) return true; // sub rsp, imm32
+        }
+        return false;
+    }
+
+    function x64EndsFunction(address, range) {
+        if (address.compare(range.base) < 0) return true;
+        const first = address.readU8();
+        if (first === 0xc3 || first === 0xc2 || first === 0xcc || first === 0x90 || first === 0x00) return true;
+        return first === 0x0f && address.add(1).readU8() === 0x0b; // ud2
+    }
+
+    function x64FunctionStartNear(site, range) {
+        const lowest = site.sub(GENERIC_FLUTTER_PROLOGUE_WINDOW);
+        const floor = lowest.compare(range.base) < 0 ? range.base : lowest;
+
+        for (let address = site; address.compare(floor) >= 0; address = address.sub(1)) {
+            if (!x64IsFunctionStart(address, range)) continue;
+            for (let distance = 1; distance <= 4; distance++) {
+                if (x64EndsFunction(address.sub(distance), range)) return address;
+            }
+        }
+        return null;
+    }
+
+    /** Instruction addresses that materialise `target` via a RIP-relative LEA (x86-64). */
+    function x64ReferencesTo(execRanges, target) {
+        const references = [];
+        const modrmValues = [0x05, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d];
+
+        for (const rex of [0x48, 0x4c]) {
+            for (const modrm of modrmValues) {
+                const pattern = `${flutterHexByte(rex)} 8d ${flutterHexByte(modrm)} ?? ?? ?? ??`;
+                for (const range of execRanges) {
+                    const rangeEnd = range.base.add(range.size);
+                    for (const match of Memory.scanSync(range.base, range.size, pattern)) {
+                        const site = match.address;
+                        if (site.add(7).compare(rangeEnd) > 0) continue;
+
+                        const displacement = site.add(3).readS32();
+                        if (site.add(7).add(displacement).equals(target)) {
+                            references.push(site);
+                        }
+                    }
+                }
+            }
+        }
+
+        return references;
+    }
+
+    /**
+     * Every function that references both "ssl_client" and "ssl_server", walked back to its
+     * prologue. Normally two: the verifier and X509_VERIFY_PARAM_lookup itself.
+     */
+    function findGenericFlutterCandidates(moduleBase, moduleSize) {
+        const arch = Process.arch;
+        if (arch !== 'arm64' && arch !== 'x64') {
+            throw new Error(`the engine-agnostic Flutter verifier supports arm64 and x86-64, not ${arch}`);
+        }
+
+        const execRanges = flutterModuleRanges(moduleBase, moduleSize, 'r-x');
+        if (execRanges.length === 0) throw new Error('libflutter.so has no executable ranges');
+
+        const references = {};
+        for (const anchor of GENERIC_FLUTTER_ANCHORS) {
+            const sites = [];
+            for (const literal of flutterStringLiterals(moduleBase, moduleSize, anchor)) {
+                const found = arch === 'arm64'
+                    ? arm64ReferencesTo(execRanges, literal)
+                    : x64ReferencesTo(execRanges, literal);
+                sites.push(...found);
+            }
+            references[anchor] = sites;
+            if (DEBUG_MODE) console.log(`Flutter verifier: "${anchor}" referenced from ${sites.length} code site(s)`);
+        }
+
+        const candidates = [];
+        const seen = new Set();
+
+        for (const clientSite of references[GENERIC_FLUTTER_ANCHORS[0]]) {
+            for (const serverSite of references[GENERIC_FLUTTER_ANCHORS[1]]) {
+                const first = clientSite.compare(serverSite) <= 0 ? clientSite : serverSite;
+                const second = first.equals(clientSite) ? serverSite : clientSite;
+
+                const distance = second.sub(first).toUInt32();
+                if (distance >= GENERIC_FLUTTER_PAIR_RADIUS) continue;
+
+                const range = execRanges.find(candidateRange => first.compare(candidateRange.base) >= 0 &&
+                    first.compare(candidateRange.base.add(candidateRange.size)) < 0);
+                if (!range) continue;
+
+                const start = arch === 'arm64'
+                    ? arm64FunctionStartNear(first, range)
+                    : x64FunctionStartNear(first, range);
+                if (!start) continue;
+
+                const key = start.toString();
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                candidates.push({ address: start, rva: start.sub(moduleBase), distance: distance, range: range });
+            }
+        }
+
+        return candidates.sort((a, b) => a.distance - b.distance);
+    }
+
+    /** True if the arm64 function at `caller` contains a BL to `callee`. */
+    function arm64FunctionCalls(range, caller, callee) {
+        const rangeEnd = range.base.add(range.size);
+        let limit = caller.add(GENERIC_FLUTTER_CALL_WINDOW);
+        if (limit.compare(rangeEnd) > 0) limit = rangeEnd;
+
+        for (let site = caller; site.add(4).compare(limit) <= 0; site = site.add(4)) {
+            const word = site.readU32() >>> 0;
+            if (((word & 0xfc000000) >>> 0) !== 0x94000000) continue; // BL <imm26>
+
+            let offset = word & 0x03ffffff;
+            if (offset & 0x02000000) offset -= 0x04000000; // sign-extend imm26
+            if (site.add(offset * 4).equals(callee)) return true;
+        }
+
+        return false;
+    }
+
+    /** True if the x86-64 function at `caller` contains a call to `callee`. */
+    function x64FunctionCalls(caller, callee) {
+        const limit = caller.add(GENERIC_FLUTTER_CALL_WINDOW);
+        let site = caller;
+
+        while (site.compare(limit) < 0) {
+            let instruction;
+            try {
+                instruction = Instruction.parse(site);
+            } catch (e) {
+                return false;
+            }
+
+            if (instruction.mnemonic === 'call' && instruction.operands.length > 0 &&
+                instruction.operands[0].type === 'imm' && ptr(instruction.operands[0].value).equals(callee)) {
+                return true;
+            }
+
+            site = instruction.next;
+        }
+
+        return false;
+    }
+
+    /**
+     * Hooks the verifier found from the string anchors. This is the kill_flutter mechanism: no
+     * signature matching at all, so it keeps working on engine builds released after this
+     * script was written.
+     */
+    function hookGenericFlutterVerifier(moduleBase, moduleSize) {
+        const candidates = findGenericFlutterCandidates(moduleBase, moduleSize);
+        if (candidates.length === 0) {
+            throw new Error('could not locate any function referencing "ssl_client" and "ssl_server"');
+        }
+
+        // The verifier calls X509_VERIFY_PARAM_lookup, which is the other candidate. Keep only
+        // candidates that call another candidate: the lookup returns a pointer, so replacing
+        // its return value with 1 would crash whatever uses it.
+        const isArm64 = Process.arch === 'arm64';
+        const verifiers = candidates.filter(candidate => candidates.some(other => {
+            if (other.address.equals(candidate.address)) return false;
+            return isArm64
+                ? arm64FunctionCalls(candidate.range, candidate.address, other.address)
+                : x64FunctionCalls(candidate.address, other.address);
+        }));
+
+        if (DEBUG_MODE && verifiers.length > 0 && verifiers.length < candidates.length) {
+            console.log(`Flutter verifier: ${verifiers.length} of ${candidates.length} anchor match(es) ` +
+                'selected (the rest are helpers such as X509_VERIFY_PARAM_lookup)');
+        }
+        if (candidates.length > 1 && verifiers.length === 0) {
+            console.log('[i] Flutter verifier: no call relation between anchor matches - hooking all of them');
+        }
+
+        const targets = verifiers.length > 0 ? verifiers : candidates;
+
+        let installed = 0;
+        for (const target of targets) {
+            const key = target.address.toString();
+            if (GENERIC_FLUTTER_HOOKED.has(key)) continue;
+            GENERIC_FLUTTER_HOOKED.add(key);
+            installed++;
+
+            // The verifier returns a bool: 1 accepts the chain, whatever the app asked for.
+            Interceptor.attach(target.address, {
+                onLeave: function (retval) {
+                    retval.replace(1);
+                }
+            });
+
+            console.log(`[+] Flutter verifier hooked at ${target.address} (RVA 0x${target.rva.toString(16)}, ` +
+                `ssl_client/ssl_server gap ${target.distance} bytes)`);
+        }
+
+        if (installed > 0) {
+            console.log('=== Flutter certificate pinning disabled (engine-agnostic verifier hook) ===');
+        } else if (DEBUG_MODE) {
+            console.log('[i] Flutter verifier already hooked');
+        }
+    }
+
     function hookFlutter(moduleBase, moduleSize) {
         if (DEBUG_MODE) console.log('\n=== Disabling Flutter certificate pinning ===');
+
+        let patternHooksInstalled = false;
 
         const relevantRanges = Process.enumerateRanges('r-x').filter(range => {
             return range.base >= moduleBase && range.base < moduleBase.add(moduleSize);
@@ -5036,7 +5573,7 @@ Java.perform(() => {
                     if (retval.toInt32() === 1) return; // Ignore successful validations
 
                     // This certificate isn't trusted by BoringSSL or the app's certificate callback. Check it ourselves
-                    // and override the result if it exactly matches our cert.
+                    // and override the result if it is our cert (or, on Dart 3.13+, a leaf issued by our CA).
                     try {
                         const x509Cert = getCurrentCert(this.x509Store);
 
@@ -5054,13 +5591,8 @@ Java.perform(() => {
                         const certDataLength = i2d_X509(x509Cert, outPtr)
                         const certData = new Uint8Array(derBuffer.readByteArray(certDataLength));
 
-                        // Accept the CA itself, or (the normal case) any certificate our
-                        // CA issued - the anchor is never sent in the chain, so requiring
-                        // an exact CA match here would reject every real connection.
                         if (isTrustedByOurCA(certData)) {
                             retval.replace(1); // We trust this certificate, return success
-                        } else {
-                            logRejectedCert('flutter', certData);
                         }
                     } catch (error) {
                         console.error('[!] Internal error in Flutter certificate unpinning:', error);
@@ -5069,9 +5601,28 @@ Java.perform(() => {
             });
 
             console.log('=== Flutter certificate pinning disabled ===');
+            patternHooksInstalled = true;
         } catch (error) {
+            // Keep going: the engine-agnostic verifier hook below does not need these patterns.
             console.error('[!] Error preparing Flutter certificate pinning hooks:', error);
-            throw error;
+        }
+
+        if (!FLUTTER_GENERIC_VERIFIER) return;
+
+        const installGenericVerifier = () => {
+            try {
+                hookGenericFlutterVerifier(moduleBase, moduleSize);
+            } catch (error) {
+                console.error('[!] Engine-agnostic Flutter verifier hooking failed:', error);
+            }
+        };
+
+        if (patternHooksInstalled) {
+            // Backstop only: keep these memory scans off the startup path.
+            setTimeout(installGenericVerifier, 0);
+        } else {
+            // Nothing else covers this build, so scan synchronously right away.
+            installGenericVerifier();
         }
     }
 
